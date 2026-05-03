@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Hollow Purple AR Simulator</title>
+    <style>
+        body { 
+            margin: 0; 
+            overflow: hidden; 
+            background-color: #000; 
+            color: #fff; 
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; 
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        #video-background { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            width: 100vw; 
+            height: 100vh; 
+            object-fit: cover; 
+            z-index: 1; 
+            opacity: 1.0; 
+            transform: scaleX(-1); /* Mirror camera */
+        }
+        #canvas-container { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            width: 100vw; 
+            height: 100vh; 
+            z-index: 2; 
+        }
+        #ui-layer { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            width: 100vw; 
+            height: 100vh; 
+            z-index: 3; 
+            display: flex; 
+            flex-direction: column; 
+            justify-content: center; 
+            align-items: center; 
+            pointer-events: none; 
+        }
+        #start-btn { 
+            pointer-events: auto; 
+            padding: 20px 40px; 
+            font-size: 24px; 
+            font-weight: bold; 
+            background: rgba(0, 0, 0, 0.6); 
+            border: 2px solid rgba(255, 255, 255, 0.8); 
+            color: white; 
+            border-radius: 50px; 
+            cursor: pointer; 
+            text-transform: uppercase; 
+            letter-spacing: 3px; 
+            backdrop-filter: blur(10px); 
+            -webkit-backdrop-filter: blur(10px);
+            transition: all 0.3s ease; 
+            box-shadow: 0 0 20px rgba(128, 0, 128, 0.5); 
+        }
+        #start-btn:hover { 
+            background: rgba(255, 255, 255, 0.1); 
+            box-shadow: 0 0 30px rgba(128, 0, 128, 0.8); 
+            transform: scale(1.05); 
+        }
+        #loading { 
+            display: none; 
+            font-size: 20px; 
+            letter-spacing: 2px; 
+            text-transform: uppercase; 
+            margin-top: 20px; 
+            animation: pulse 1.5s infinite; 
+            text-shadow: 0 2px 5px #000;
+        }
+        #hint { 
+            font-size: 24px; 
+            font-weight: 300; 
+            margin-top: 20px; 
+            opacity: 0; 
+            transition: opacity 1s; 
+            text-shadow: 0 2px 6px rgba(0,0,0,1); 
+            text-transform: uppercase;
+            letter-spacing: 2px;
+        }
+        #flash { 
+            position: absolute; 
+            top: 0; 
+            left: 0; 
+            width: 100vw; 
+            height: 100vh; 
+            background: #fff; 
+            z-index: 10; 
+            opacity: 0; 
+            pointer-events: none; 
+            transition: opacity 0.1s; 
+        }
+        @keyframes pulse { 0% { opacity: 0.5; } 50% { opacity: 1; } 100% { opacity: 0.5; } }
+        .hidden { display: none !important; }
+    </style>
+    <!-- MediaPipe scripts (No drawing utils used to avoid "pipes") -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <!-- Three.js Import Map -->
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+          "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+      }
+    </script>
+</head>
+<body>
+    <video id="video-background" autoplay playsinline></video>
+    <div id="canvas-container"></div>
+    <div id="flash"></div>
+    <div id="ui-layer">
+        <button id="start-btn">Tap to Start</button>
+        <div id="loading">Initializing Camera & AI...</div>
+        <div id="hint">Raise your hands</div>
+    </div>
+
+    <!-- Main Logic -->
+    <script type="module">
+        import * as THREE from 'https://unpkg.com/three@0.160.0/build/three.module.js';
+        import { EffectComposer } from 'https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/EffectComposer.js';
+        import { RenderPass } from 'https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/RenderPass.js';
+        import { UnrealBloomPass } from 'https://unpkg.com/three@0.160.0/examples/jsm/postprocessing/UnrealBloomPass.js';
+
+        // --- UI & State ---
+        const videoElement = document.getElementById('video-background');
+        const startBtn = document.getElementById('start-btn');
+        const loadingText = document.getElementById('loading');
+        const hintText = document.getElementById('hint');
+        const flashDiv = document.getElementById('flash');
+
+        let handResults = null;
+        let isMerged = false;
+        let fusionCooldown = 0;
+        let cameraShake = 0;
+        let audioCtx;
+        let isRunning = false;
+        const clock = new THREE.Clock();
+
+        // --- Audio Effects ---
+        function playFusionSound() {
+            if (!audioCtx) return;
+            if (audioCtx.state === 'suspended') audioCtx.resume();
+            
+            // Sub bass drop
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(200, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(10, audioCtx.currentTime + 1.2);
+            gain.gain.setValueAtTime(1, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 1.2);
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 1.2);
+            
+            // High-end sizzle / blast
+            const bufferSize = audioCtx.sampleRate * 1.5;
+            const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+            const data = buffer.getChannelData(0);
+            for (let i = 0; i < bufferSize; i++) {
+                data[i] = Math.random() * 2 - 1;
+            }
+            const noiseSource = audioCtx.createBufferSource();
+            noiseSource.buffer = buffer;
+            
+            const noiseFilter = audioCtx.createBiquadFilter();
+            noiseFilter.type = 'lowpass';
+            noiseFilter.frequency.setValueAtTime(2000, audioCtx.currentTime);
+            noiseFilter.frequency.exponentialRampToValueAtTime(100, audioCtx.currentTime + 1.5);
+            
+            const noiseGain = audioCtx.createGain();
+            noiseGain.gain.setValueAtTime(0.8, audioCtx.currentTime);
+            noiseGain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 1.5);
+            
+            noiseSource.connect(noiseFilter);
+            noiseFilter.connect(noiseGain);
+            noiseGain.connect(audioCtx.destination);
+            noiseSource.start();
+        }
+
+        function triggerFlash() {
+            flashDiv.style.opacity = '1';
+            setTimeout(() => {
+                flashDiv.style.opacity = '0';
+            }, 150);
+        }
+
+        // --- Three.js Setup ---
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        
+        // Orthographic mapping is easier for 2D screen tracking, but perspective adds depth.
+        // We'll use perspective and map coords to z=0 plane.
+        const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 100);
+        camera.position.z = 10;
+
+        const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: false });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        container.appendChild(renderer.domElement);
+
+        // Bloom Post-processing for glowing energy
+        const renderScene = new RenderPass(scene, camera);
+        renderScene.clearAlpha = 0; 
+        
+        // UnrealBloomPass params: resolution, strength, radius, threshold
+        const bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 2.5, 0.8, 0.1);
+        
+        const composer = new EffectComposer(renderer);
+        composer.addPass(renderScene);
+        composer.addPass(bloomPass);
+
+        // Generate dynamic glow texture for particles
+        function createGlowTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+            grad.addColorStop(0, 'rgba(255,255,255,1)');
+            grad.addColorStop(0.1, 'rgba(255,255,255,0.8)');
+            grad.addColorStop(0.4, 'rgba(255,255,255,0.2)');
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0,0,64,64);
+            return new THREE.CanvasTexture(canvas);
+        }
+        const glowTex = createGlowTexture();
+
+        // --- Particle System ---
+        class PowerEffect {
+            constructor(scene, type) {
+                this.type = type; // 'RED', 'BLUE', 'PURPLE'
+                this.maxParticles = type === 'PURPLE' ? 12000 : 4000;
+                
+                this.positions = new Float32Array(this.maxParticles * 3);
+                this.velocities = new Float32Array(this.maxParticles * 3);
+                this.ages = new Float32Array(this.maxParticles);
+                this.lifespans = new Float32Array(this.maxParticles);
+                
+                // Colors: Red, Blue, Purple
+                let colorHex = type === 'RED' ? 0xff2200 : (type === 'BLUE' ? 0x0066ff : 0xaa00ff);
+                
+                for(let i=0; i<this.maxParticles; i++) {
+                    this.lifespans[i] = Math.random() * (type === 'PURPLE' ? 1.5 : 1.0);
+                    this.ages[i] = Math.random() * this.lifespans[i];
+                    // Start hidden
+                    this.positions[i*3] = 9999;
+                }
+                
+                const geo = new THREE.BufferGeometry();
+                geo.setAttribute('position', new THREE.BufferAttribute(this.positions, 3));
+                
+                const mat = new THREE.PointsMaterial({
+                    color: colorHex,
+                    size: type === 'PURPLE' ? 1.0 : 0.6,
+                    map: glowTex,
+                    blending: THREE.AdditiveBlending,
+                    transparent: true,
+                    depthWrite: false,
+                    opacity: 0.9
+                });
+                
+                this.points = new THREE.Points(geo, mat);
+                scene.add(this.points);
+                
+                this.active = false;
+                this.activeFrames = 0; // to prevent flickering
+                this.cx = 0; this.cy = 0; this.cz = 0;
+                this.targetCx = 0; this.targetCy = 0;
+            }
+            
+            update(dt) {
+                if(!this.active) {
+                    this.activeFrames--;
+                    if(this.activeFrames <= 0) {
+                        this.points.visible = false;
+                        return;
+                    }
+                } else {
+                    this.activeFrames = 3; // Keep alive for a few frames to prevent glitchy flickering
+                }
+                this.points.visible = true;
+                
+                // Smooth interpolation for coordinates
+                this.cx += (this.targetCx - this.cx) * (dt * 15);
+                this.cy += (this.targetCy - this.cy) * (dt * 15);
+                
+                const pos = this.positions;
+                const vel = this.velocities;
+                
+                for(let i=0; i<this.maxParticles; i++) {
+                    let i3 = i*3;
+                    this.ages[i] += dt;
+                    
+                    if(this.ages[i] >= this.lifespans[i]) {
+                        this.ages[i] = 0;
+                        
+                        // Respawn around center
+                        let r = Math.random() * (this.type === 'PURPLE' ? 1.5 : 0.8);
+                        let theta = Math.random() * Math.PI * 2;
+                        let phi = Math.acos((Math.random() * 2) - 1);
+                        
+                        pos[i3] = this.cx + r * Math.sin(phi) * Math.cos(theta);
+                        pos[i3+1] = this.cy + r * Math.sin(phi) * Math.sin(theta);
+                        pos[i3+2] = this.cz + r * Math.cos(phi);
+                        
+                        if(this.type === 'RED') {
+                            // Chaotic explosive fire
+                            let speed = 2 + Math.random() * 4;
+                            vel[i3] = (pos[i3] - this.cx) * speed + (Math.random()-0.5)*3;
+                            vel[i3+1] = (pos[i3+1] - this.cy) * speed + (Math.random()-0.5)*3 + 2; // goes slightly up
+                            vel[i3+2] = (pos[i3+2] - this.cz) * speed + (Math.random()-0.5)*3;
+                        } else if(this.type === 'BLUE') {
+                            // Starts with low velocity, pulled via gravity later
+                            vel[i3] = (Math.random()-0.5);
+                            vel[i3+1] = (Math.random()-0.5);
+                            vel[i3+2] = (Math.random()-0.5);
+                        } else if(this.type === 'PURPLE') {
+                            // Massive outward shockwave
+                            let speed = 8 + Math.random() * 12;
+                            vel[i3] = Math.sin(phi) * Math.cos(theta) * speed;
+                            vel[i3+1] = Math.sin(phi) * Math.sin(theta) * speed;
+                            vel[i3+2] = Math.cos(phi) * speed;
+                        }
+                    }
+                    
+                    // Apply physics based on type
+                    if(this.type === 'RED') {
+                        vel[i3+1] += dt * 3; // chaotic heat rises
+                        pos[i3] += vel[i3] * dt;
+                        pos[i3+1] += vel[i3+1] * dt;
+                        pos[i3+2] += vel[i3+2] * dt;
+                        
+                    } else if(this.type === 'BLUE') {
+                        // Gravitational pull
+                        let dx = pos[i3] - this.cx;
+                        let dy = pos[i3+1] - this.cy;
+                        let dz = pos[i3+2] - this.cz;
+                        let dist = Math.sqrt(dx*dx + dy*dy + dz*dz) || 0.01;
+                        
+                        let force = -6.0 / (dist * dist + 0.5); // avoid singularity
+                        vel[i3] += (dx/dist) * force * dt;
+                        vel[i3+1] += (dy/dist) * force * dt;
+                        vel[i3+2] += (dz/dist) * force * dt;
+                        
+                        // Orbit/Curl
+                        let crossX = vel[i3+1]*dz - vel[i3+2]*dy;
+                        let crossY = vel[i3+2]*dx - vel[i3]*dz;
+                        let crossZ = vel[i3]*dy - vel[i3+1]*dx;
+                        
+                        vel[i3] += crossX * dt * 0.8;
+                        vel[i3+1] += crossY * dt * 0.8;
+                        vel[i3+2] += crossZ * dt * 0.8;
+                        
+                        vel[i3] *= 0.94; // slight drag
+                        vel[i3+1] *= 0.94;
+                        vel[i3+2] *= 0.94;
+                        
+                        pos[i3] += vel[i3] * dt;
+                        pos[i3+1] += vel[i3+1] * dt;
+                        pos[i3+2] += vel[i3+2] * dt;
+                        
+                    } else if(this.type === 'PURPLE') {
+                        pos[i3] += vel[i3] * dt;
+                        pos[i3+1] += vel[i3+1] * dt;
+                        pos[i3+2] += vel[i3+2] * dt;
+                        // strong drag for shockwave
+                        vel[i3] *= 0.88;
+                        vel[i3+1] *= 0.88;
+                        vel[i3+2] *= 0.88;
+                    }
+                }
+                
+                this.points.geometry.attributes.position.needsUpdate = true;
+            }
+        }
+
+        const redPower = new PowerEffect(scene, 'RED');
+        const bluePower = new PowerEffect(scene, 'BLUE');
+        const purplePower = new PowerEffect(scene, 'PURPLE');
+
+        // Coordinate Mapping helper
+        function mapToWorld(x, y) {
+            let viewHeight = 2 * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * camera.position.z;
+            let viewWidth = viewHeight * camera.aspect;
+            // The video is mirrored via CSS scaleX(-1), so left of screen = x close to 1 from MediaPipe (since it faces user).
+            // We want to map MediaPipe's coordinates directly to screen world.
+            // If MediaPipe X is 0 (right physical hand, left on camera image), video scaleX(-1) makes it right on screen.
+            // So screen X is (x - 0.5) * viewWidth.
+            return {
+                x: ((1 - x) - 0.5) * viewWidth,
+                y: -(y - 0.5) * viewHeight,
+                z: 0
+            };
+        }
+
+        // --- MediaPipe Hand Tracking Setup ---
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1, // High accuracy
+            minDetectionConfidence: 0.5, // Lowered slightly for better recognition
+            minTrackingConfidence: 0.5   // Lowered slightly to prevent dropping track
+        });
+        hands.onResults((results) => {
+            handResults = results;
+        });
+
+        // --- Main Animation Loop ---
+        function animate() {
+            requestAnimationFrame(animate);
+            if (!isRunning) return;
+            
+            // Limit delta time in case of tab out
+            let dt = Math.min(clock.getDelta(), 0.1); 
+            
+            if(fusionCooldown > 0) fusionCooldown -= dt;
+            
+            redPower.active = false;
+            bluePower.active = false;
+            purplePower.active = false;
+            
+            let lHand = null, rHand = null;
+            
+            if(handResults && handResults.multiHandLandmarks) {
+                for(let i=0; i<handResults.multiHandLandmarks.length; i++) {
+                    let label = handResults.multiHandedness[i].label; 
+                    
+                    // Use Landmark 9 (Middle finger base) for maximum stability
+                    let lm = handResults.multiHandLandmarks[i][9]; 
+                    let pos = mapToWorld(lm.x, lm.y);
+                    
+                    if(label === "Left") rHand = pos; 
+                    else lHand = pos;
+                }
+            }
+            
+            // Merge logic
+            if(lHand && rHand) {
+                let dx = lHand.x - rHand.x;
+                let dy = lHand.y - rHand.y;
+                let dist = Math.sqrt(dx*dx + dy*dy);
+                
+                // If hands are close, trigger Purple
+                if(dist < 3.5 && fusionCooldown <= 0) {
+                    if(!isMerged) {
+                        isMerged = true;
+                        triggerFlash();
+                        if(navigator.vibrate) navigator.vibrate([300, 50, 200, 50, 600]);
+                        cameraShake = 0.8;
+                        playFusionSound();
+                    }
+                    purplePower.active = true;
+                    purplePower.targetCx = (lHand.x + rHand.x) / 2;
+                    purplePower.targetCy = (lHand.y + rHand.y) / 2;
+                } else {
+                    if(isMerged) {
+                        isMerged = false;
+                        fusionCooldown = 1.0; // Cooldown before can merge again
+                    }
+                    // Show individual powers
+                    redPower.active = true;
+                    redPower.targetCx = rHand.x;
+                    redPower.targetCy = rHand.y;
+                    
+                    bluePower.active = true;
+                    bluePower.targetCx = lHand.x;
+                    bluePower.targetCy = lHand.y;
+                }
+            } else {
+                isMerged = false;
+                if(rHand) { 
+                    redPower.active = true; redPower.targetCx = rHand.x; redPower.targetCy = rHand.y; 
+                }
+                
+                if(lHand) { 
+                    bluePower.active = true; bluePower.targetCx = lHand.x; bluePower.targetCy = lHand.y; 
+                }
+            }
+            
+            redPower.update(dt);
+            bluePower.update(dt);
+            purplePower.update(dt);
+            
+            // Camera Shake application
+            if(cameraShake > 0) {
+                camera.position.x = (Math.random() - 0.5) * cameraShake;
+                camera.position.y = (Math.random() - 0.5) * cameraShake;
+                cameraShake *= 0.92;
+                if (cameraShake < 0.01) cameraShake = 0;
+            } else {
+                camera.position.x = 0;
+                camera.position.y = 0;
+            }
+            
+            // Render directly, no composer needed to preserve transparency
+            renderer.render(scene, camera);
+        }
+
+        // --- Event Listeners & Initialization ---
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        startBtn.addEventListener('click', async () => {
+            // Init audio context on user gesture
+            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            if(audioCtx.state === 'suspended') audioCtx.resume();
+            
+            startBtn.classList.add('hidden');
+            loadingText.style.display = 'block';
+            
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } } 
+                });
+                videoElement.srcObject = stream;
+                
+                // Wait for video metadata to load
+                videoElement.onloadedmetadata = () => {
+                    videoElement.play();
+                };
+
+                videoElement.onplaying = async () => {
+                    try {
+                        // Ensure models are fully loaded
+                        await hands.initialize();
+                        
+                        // Send frames to MediaPipe
+                        const sendFrame = async () => {
+                            if (videoElement.readyState >= 2) {
+                                try {
+                                    await hands.send({image: videoElement});
+                                } catch(e) {}
+                            }
+                            if (videoElement.requestVideoFrameCallback) {
+                                videoElement.requestVideoFrameCallback(sendFrame);
+                            } else {
+                                requestAnimationFrame(sendFrame);
+                            }
+                        };
+
+                        // Initial warmup frame
+                        await hands.send({image: videoElement});
+                        
+                        loadingText.style.display = 'none';
+                        hintText.style.opacity = '1';
+                        isRunning = true;
+                        clock.start();
+                        animate(); // Start Three.js loop
+                        
+                        if (videoElement.requestVideoFrameCallback) {
+                            videoElement.requestVideoFrameCallback(sendFrame);
+                        } else {
+                            requestAnimationFrame(sendFrame);
+                        }
+                        
+                        // Fade out hint after a few seconds
+                        setTimeout(() => {
+                            hintText.style.opacity = '0';
+                        }, 4000);
+                    } catch(err) {
+                        console.error("AI Initialization Error:", err);
+                        alert("Failed to initialize AI. Please refresh and try again.");
+                        startBtn.classList.remove('hidden');
+                        loadingText.style.display = 'none';
+                    }
+                };
+            } catch (err) {
+                console.error(err);
+                alert("Camera access denied or unavailable. Please enable it to use this app.");
+                startBtn.classList.remove('hidden');
+                loadingText.style.display = 'none';
+            }
+        });
+
+    </script>
+</body>
+</html>
